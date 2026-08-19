@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Ingest inbox for the Omeka S Bulk Page Ingest module: an S3 bucket the admin
+  browser uploads page captures into, plus a least-privilege IAM policy for the
+  Omeka host to drain it.
+
+# Deploy this as its own stack, separate from anything else you run. The bucket
+# is transient staging -- captures are deleted as soon as they are ingested, and
+# expired after 14 days if they are not -- but a stack that owns a bucket can
+# empty it, and there is no reason for that blast radius to overlap with an
+# application stack you update often. DeletionPolicy is Retain regardless.
+#
+#   aws cloudformation deploy \
+#     --stack-name omeka-ingest-inbox \
+#     --template-file template.yaml \
+#     --capabilities CAPABILITY_IAM \
+#     --parameter-overrides \
+#         BucketName=my-omeka-ingest \
+#         AdminOrigin=https://omeka.example.org
+#
+# Then put the bucket name into Admin -> Modules -> Bulk Page Ingest ->
+# Configure, and attach the output policy to the role your Omeka host runs as.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: >-
+      Globally unique name for the inbox bucket. Use one bucket per
+      environment; sharing an inbox between staging and production is how a
+      librarian's uploads end up on the wrong site.
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    ConstraintDescription: must be a valid S3 bucket name (lowercase, 3-63 chars)
+
+  AdminOrigin:
+    Type: String
+    Description: >-
+      Scheme and host of the Omeka admin the librarian uploads from, with no
+      trailing slash or path, e.g. https://omeka.example.org. This is the only
+      origin allowed to PUT into the inbox. Getting it wrong does not fail the
+      deploy -- it fails every upload in the browser, with a CORS error.
+    AllowedPattern: '^https?://[^/]+$'
+    ConstraintDescription: must be scheme://host with no trailing slash
+
+  RetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      How long an un-ingested capture survives. Comfortably longer than any
+      upload-then-ingest sitting; the point is that captures abandoned mid
+      workflow cannot accumulate indefinitely.
+
+  PdfBuilderFunctionArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. ARN of a whole-book PDF builder Lambda, if you run one. When
+      set, the output policy also grants permission to invoke it. Leave blank
+      if you are not building PDFs -- the module works without it.
+
+Conditions:
+  HasPdfBuilder: !Not [!Equals [!Ref PdfBuilderFunctionArn, '']]
+
+Resources:
+  IngestBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+
+      # Nothing in here is ever served to the public. Captures arrive through a
+      # presigned PUT and leave through a presigned GET, both signed by the
+      # Omeka host, so no object ever needs to be readable without a signature.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+
+      # The upload is cross-origin: the browser is on the Omeka admin and PUTs
+      # to S3 directly. ETag has to be exposed because the uploader reads it to
+      # confirm each part landed.
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Ref AdminOrigin]
+            AllowedMethods: [PUT, GET, HEAD]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag]
+            MaxAge: 3000
+
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-un-ingested-captures
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+
+          # This one matters more than it looks. A browser upload of a 30 MB
+          # capture that fails partway leaves paid-for parts that do not appear
+          # in an object listing at all, so nobody notices them.
+          - Id: abort-failed-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  # A policy rather than a role, because the Omeka host already runs as
+  # something. Attach this to that role; do not create a second identity, and
+  # do not put access keys on the box.
+  IngestPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: !Sub 'Drain the ${BucketName} ingest inbox from the Omeka host'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # ListBucket is on the bucket; the object actions are on its contents.
+          # Two ARN shapes, which is the usual reason a policy like this looks
+          # right and denies everything.
+          - Sid: ListInbox
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt IngestBucket.Arn
+
+          # DeleteObject is not optional. The module deletes each capture once
+          # it is safely in Omeka, which is what makes the inbox the work queue
+          # -- a run that dies at page 180 leaves the outstanding 70 behind and
+          # a re-run finishes them.
+          - Sid: StageAndDrainCaptures
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:DeleteObject
+            Resource: !Sub '${IngestBucket.Arn}/*'
+
+          - !If
+            - HasPdfBuilder
+            - Sid: InvokePdfBuilder
+              Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Ref PdfBuilderFunctionArn
+            - !Ref AWS::NoValue
+
+Outputs:
+  IngestBucketName:
+    Description: Paste this into Admin -> Modules -> Bulk Page Ingest -> Configure
+    Value: !Ref IngestBucket
+
+  IngestPolicyArn:
+    Description: Attach this managed policy to the IAM role your Omeka host runs as
+    Value: !Ref IngestPolicy
