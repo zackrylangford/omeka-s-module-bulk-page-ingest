@@ -34,10 +34,11 @@ browser  ──presigned PUT──▶  S3 inbox  ──background job──▶  
    This bypasses nginx and PHP entirely, retiring the 100 MB cap, the 20-file
    cap and the 60 s ceiling at once — for every upload, not just ledgers.
 2. A **background job** drains the inbox onto the item, one capture at a time.
-   Omeka's job runner has no web timeout (a 16-minute job is already on record
-   on this box).
-3. The existing derivative pipeline turns each new original into a pyramid and
-   a canvas sidecar in ~12 s, unattended. **No pipeline change.**
+   Omeka's job runner has no web timeout; runs of sixteen minutes and more are
+   routine.
+3. Omeka creates the media through core's `url` ingester, which stores the
+   original and its thumbnails as it would for any upload. **Nothing downstream
+   needs to know this module exists.**
 
 Sequential by necessity: 750 MB peak against the ~1.18 GB available on the 2 GB
 instance this was measured on leaves no room for a second concurrent `convert`.
@@ -99,6 +100,84 @@ docblock describes as the way to keep a signed URL's secrets out of the
 database. Presigned URLs are minted immediately before use, so the expiry
 concern that made that design reject this never arises.
 
+## Installation
+
+1. Create the inbox bucket and IAM policy. `template.yaml` does both:
+
+   ```bash
+   aws cloudformation deploy \
+     --stack-name omeka-ingest-inbox \
+     --template-file template.yaml \
+     --capabilities CAPABILITY_IAM \
+     --parameter-overrides \
+         BucketName=my-omeka-ingest \
+         AdminOrigin=https://omeka.example.org
+   ```
+
+   Attach the output `IngestPolicyArn` to the IAM role your Omeka host runs as.
+   If you would rather build the bucket by hand, the template is short enough to
+   read as a specification: public access blocked, AES256, CORS allowing `PUT`,
+   `GET` and `HEAD` from your admin origin with `ETag` exposed, and a lifecycle
+   rule that expires un-ingested captures.
+
+2. Copy the `BulkPageIngest` directory into your Omeka S `modules/` directory,
+   then **Modules → Bulk Page Ingest → Install**.
+
+3. **Configure** and set the inbox bucket name.
+
+## Whole-book PDF (optional)
+
+A book uploaded as one image per page has no single file to hand a patron, so
+this module can ask a Lambda to assemble one at ingest — pre-built rather than
+on demand, because a patron who clicks Download and waits a minute leaves.
+
+**This part is not self-contained.** It needs a IIIF Image API endpoint that
+also serves canvas sidecars, which is more than the module can create for you.
+Leave the PDF builder setting blank and none of it runs; ingest is unaffected.
+The contract is written down here so a different pipeline can satisfy it.
+
+**Sidecars.** For each medium, the module fetches:
+
+```
+GET {iiif_base}/{namespace}/{storage_id}/canvases.json
+```
+
+`namespace` defaults to `omeka` and comes from `IIIF_NAMESPACE`. It expects:
+
+```json
+{ "canvases": [ { "id": "...", "width": 4000, "height": 6000 } ] }
+```
+
+Only the first canvas is read. Omeka records pixel dimensions nowhere, and the
+builder needs them to size each PDF page and to request the right long edge —
+without them a landscape spread is letterboxed onto a portrait sheet. A medium
+whose sidecar is missing or non-200 is **skipped**, not guessed at, so an item
+whose derivatives are still building produces no PDF rather than a wrong one.
+
+**The builder invocation.** Asynchronous (`InvocationType: Event`) and
+fire-and-forget — a 250-page book takes about 3.7 minutes to assemble, and the
+artifact appearing is the completion signal:
+
+```json
+{
+  "item_id": 42,
+  "title": "optional item title",
+  "pages": [ { "id": "...", "width": 4000, "height": 6000 } ]
+}
+```
+
+`pages` is in reading order — sorted by `o:source` with natural collation, the
+same key the Omeka admin and a IIIF manifest both order by, so the PDF cannot
+disagree with a reader about what page 12 is.
+
+**Where the result is expected.** `{iiif_base}/{namespace}/item-{id}.pdf`. The
+module builds that URL but never fetches it; writing the object there is the
+Lambda's job.
+
+The module does not ship that Lambda. Writing one means reading the Image API at
+the given dimensions and assembling a PDF — worth knowing before you enable the
+setting.
+
 ## Dependencies
 
 - **Omeka S ^4.0.0** (developed against 4.2.1)
@@ -118,8 +197,60 @@ into another environment's inbox would look like it was working.
 | Setting | Meaning |
 |---|---|
 | Ingest inbox bucket | the S3 bucket the browser uploads captures into |
+| IIIF Image API base URL | only used by the PDF builder; blank is fine without it |
 | Whole-book PDF builder function | optional Lambda; blank skips PDF building |
 
+If TranscriptionManager is installed and has its IIIF base set, that value is
+used when this module's own is blank — one endpoint, one place to set it. On an
+install without it the fallback never matches.
+
 `config/module.config.php` also reads `BULK_INGEST_BUCKET`,
-`BULK_PDF_BUILDER_FUNCTION`, `AWS_REGION` and `IIIF_NAMESPACE` from the
-environment, for container-style deployments. Settings win when both are set.
+`BULK_PDF_BUILDER_FUNCTION`, `IIIF_BASE`, `AWS_REGION` and `IIIF_NAMESPACE` from
+the environment, for container-style deployments. Settings win when both are set.
+
+`presign_ttl` (900 s) is the lifetime of the signed GET the ingester downloads
+through. URLs are minted immediately before each medium is created rather than
+in a batch up front, so it only has to outlive one page.
+
+## Permissions
+
+No ACL rules are registered, so Omeka's defaults apply: reaching the uploader
+needs permission to edit the item, and the configuration form is Global
+Administrators only. Jobs run as the identity that dispatched them.
+
+**No AWS credentials reach the browser.** Presigned URLs are minted server-side
+and the upload key is derived from the item id, never taken from the client — a
+caller that chose its own key could write anywhere in the bucket.
+
+## Known limitations
+
+Current characteristics, not bugs in disguise.
+
+- **AWS only.** Presigned PUTs and the S3 list/delete calls are S3-specific.
+  An S3-compatible endpoint would probably work and has not been tried.
+- **The PDF builder is not included**, and the pipeline it expects is a real
+  prerequisite rather than a detail. See above.
+- **One item at a time.** The uploader is scoped to a single item by route, and
+  the inbox prefix is derived from the item id.
+- **Sequential ingest, by necessity.** ~5–8 s per capture with no parallelism,
+  because a second concurrent ImageMagick does not fit in memory on a small
+  instance. A larger host could go faster and there is no setting for it.
+- **No progress bar for the ingest itself.** The upload half reports per-file
+  progress; the job half is visible only in Omeka's job log.
+- **A capture that fails ingest stays in the inbox** and is reported at the end.
+  That is deliberate — the inbox is the work queue — but it does mean a
+  repeatedly failing file needs removing by hand.
+- **Filenames order the book.** `o:source` is the scanner's filename and the
+  sort is natural collation, so `page_2` precedes `page_10`. Captures named
+  without a consistent numbering will not order sensibly.
+
+## Provenance
+
+Extracted from a private monorepo where it has run in production against
+Omeka S 4.x. Deployment-specific values were removed rather than parameterised,
+and the history here starts at extraction.
+
+## License
+
+GPL-3.0-or-later, matching Omeka S itself — a module is a derivative work of the
+application it extends. See [LICENSE](LICENSE).
