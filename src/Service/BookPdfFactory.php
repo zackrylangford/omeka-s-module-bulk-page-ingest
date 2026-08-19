@@ -19,17 +19,12 @@ class BookPdfFactory implements FactoryInterface
 
         $config = $services->get('Config')['bulkpageingest'] ?? [];
 
-        // Reuse the IIIF base the transcription module is already configured
-        // with, so one setting drives every consumer of the Image API and there
-        // is no second place to point at the wrong environment.
-        $iiifBase = rtrim(
-            (string) $services->get('Omeka\Settings')->get('transcription_manager_iiif_base', ''),
-            '/'
-        );
+        $iiifBase = \BulkPageIngest\Module::iiifBase($services);
         if ($iiifBase === '') {
             throw new RuntimeException(
-                'BulkPageIngest: no IIIF base configured. Set the IIIF Distribution Base URL '
-                . 'in the Transcription Manager module configuration.'
+                'BulkPageIngest: no IIIF Image API base configured. Set it in '
+                . 'Admin → Modules → Bulk Page Ingest → Configure, or leave the PDF '
+                . 'builder blank to skip PDF building.'
             );
         }
 

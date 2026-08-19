@@ -102,6 +102,7 @@ return [
          * original file to hand over.
          */
         'pdf_builder_function' => getenv('BULK_PDF_BUILDER_FUNCTION') ?: '',
+        'iiif_base' => getenv('IIIF_BASE') ?: '',
         'namespace' => getenv('IIIF_NAMESPACE') ?: 'omeka',
     ],
 ];

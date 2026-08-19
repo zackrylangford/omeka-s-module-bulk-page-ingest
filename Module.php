@@ -65,6 +65,18 @@ class Module extends AbstractModule
      */
     public const SETTING_BUCKET = 'bulk_page_ingest_bucket';
     public const SETTING_PDF_BUILDER = 'bulk_page_ingest_pdf_builder_function';
+    public const SETTING_IIIF_BASE = 'bulk_page_ingest_iiif_base';
+
+    /**
+     * A sibling module's IIIF base setting, honoured when ours is blank.
+     *
+     * Only relevant on an install that also runs that module. It is checked
+     * because both modules consume the same Image API endpoint, and two
+     * settings that must agree are two chances to point half a site at the
+     * wrong environment. Where it is absent this simply never matches, which
+     * is the normal case.
+     */
+    private const SIBLING_IIIF_BASE = 'transcription_manager_iiif_base';
 
     /**
      * This install's ingest inbox bucket, or '' when unconfigured.
@@ -80,6 +92,26 @@ class Module extends AbstractModule
         }
 
         return trim((string) ($services->get('Config')['bulkpageingest']['bucket'] ?? ''));
+    }
+
+    /**
+     * The IIIF Image API base the PDF builder reads canvases from, or ''.
+     *
+     * Resolution order: this module's own setting, then a sibling module's if
+     * one is installed and set, then module config for container deployments.
+     */
+    public static function iiifBase($services): string
+    {
+        $settings = $services->get('Omeka\Settings');
+
+        foreach ([self::SETTING_IIIF_BASE, self::SIBLING_IIIF_BASE] as $key) {
+            $value = trim((string) $settings->get($key, ''));
+            if ($value !== '') {
+                return rtrim($value, '/');
+            }
+        }
+
+        return rtrim(trim((string) ($services->get('Config')['bulkpageingest']['iiif_base'] ?? '')), '/');
     }
 
     /** This install's whole-book PDF builder function, or '' when unconfigured. */
@@ -98,6 +130,7 @@ class Module extends AbstractModule
         $services = $this->getServiceLocator();
         $bucket = $services->get('Omeka\Settings')->get(self::SETTING_BUCKET, '');
         $builder = $services->get('Omeka\Settings')->get(self::SETTING_PDF_BUILDER, '');
+        $iiifBase = $services->get('Omeka\Settings')->get(self::SETTING_IIIF_BASE, '');
 
         $e = fn ($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
 
@@ -117,6 +150,15 @@ class Module extends AbstractModule
             . 'Use a separate bucket per environment, and never share one between a '
             . 'staging and a production install. '
             . 'The bucket\'s CORS policy must allow this site\'s origin, or uploads fail in the browser.</p>';
+        $html .= '</div>';
+
+        $html .= '<div class="field">';
+        $html .= '<div class="field-meta"><label for="' . self::SETTING_IIIF_BASE . '">IIIF Image API base URL</label></div>';
+        $html .= '<div class="inputs"><input type="text" size="45" name="' . self::SETTING_IIIF_BASE . '"'
+            . ' id="' . self::SETTING_IIIF_BASE . '" value="' . $e($iiifBase) . '"'
+            . ' placeholder="https://iiif.example.org" /></div>';
+        $html .= '<p class="explanation">Bare host, no path. Only used by the whole-book PDF builder, '
+            . 'which reads canvas dimensions from it. Leave blank if you are not building PDFs.</p>';
         $html .= '</div>';
 
         $html .= '<div class="field">';
@@ -141,6 +183,10 @@ class Module extends AbstractModule
         // Trimmed, because a trailing space in a bucket name produces an AWS
         // error several layers away from the field that caused it.
         $settings->set(self::SETTING_BUCKET, trim((string) ($params[self::SETTING_BUCKET] ?? '')));
+        $settings->set(
+            self::SETTING_IIIF_BASE,
+            rtrim(trim((string) ($params[self::SETTING_IIIF_BASE] ?? '')), '/')
+        );
         $settings->set(self::SETTING_PDF_BUILDER, trim((string) ($params[self::SETTING_PDF_BUILDER] ?? '')));
 
         return true;
