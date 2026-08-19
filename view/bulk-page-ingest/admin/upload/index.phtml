@@ -1,0 +1,168 @@
+<?php
+/**
+ * Upload page captures onto one item.
+ *
+ * The whole point of this screen is that the files do not come through here.
+ * The browser PUTs each capture straight to S3 with a presigned URL, so a
+ * 250-page, 2.75 GB ledger never meets nginx's 100 MB body cap, PHP's 20-file
+ * limit, or the 60 s request ceiling. Then a background job drains the inbox.
+ *
+ * Variables:
+ *   $configured, $item, $itemId, $existingMediaCount, $csrfToken,
+ *   $maxFileBytes, $allowedExtensions
+ */
+$this->htmlElement('body')->appendAttribute('class', 'bulk-page-ingest upload');
+$this->headTitle($this->translate('Upload page captures'));
+?>
+
+<?php echo $this->pageTitle(sprintf(
+    $this->translate('Upload page captures — Item #%d'),
+    $itemId
+)); ?>
+
+<?php if (!$configured): ?>
+    <?php
+    /**
+     * Unconfigured: say what is missing and stop.
+     *
+     * The bucket has no default on purpose — a default would have been a *dev*
+     * bucket, and an unconfigured production server would then have accepted a
+     * librarian's ledger into the wrong environment and reported success. Better
+     * to refuse clearly here than to fail convincingly later.
+     */
+    ?>
+    <div class="messages">
+        <p class="error">
+            <?php echo $this->translate(
+                'Bulk Page Ingest is not configured yet, so uploads are disabled.'
+            ); ?>
+        </p>
+    </div>
+    <p>
+        <?php echo $this->translate(
+            'Set the ingest inbox bucket in Modules → Bulk Page Ingest → Configure. '
+            . 'It is intentionally blank on a new install so that a server cannot '
+            . 'inherit another environment\'s bucket by accident.'
+        ); ?>
+    </p>
+    <p>
+        <a class="button" href="<?php echo $this->escapeHtml($this->url('admin/default', ['controller' => 'module', 'action' => 'configure'], ['query' => ['id' => 'BulkPageIngest']])); ?>">
+            <?php echo $this->translate('Configure Bulk Page Ingest'); ?>
+        </a>
+    </p>
+    <?php return; ?>
+<?php endif; ?>
+
+<style>
+.bpi-wrap { max-width: 900px; }
+.bpi-item { background: #f6f6f6; border: 1px solid #e0e0e0; border-radius: 4px; padding: 1em; margin-bottom: 1.25em; }
+.bpi-item h4 { margin: 0 0 .25em; }
+.bpi-item p { margin: .25em 0; color: #555; }
+
+.bpi-drop { border: 2px dashed #b9b9b9; border-radius: 6px; padding: 2.5em 1.5em; text-align: center; background: #fafafa; transition: border-color .15s, background .15s; }
+.bpi-drop.is-over { border-color: #205493; background: #eef4fb; }
+.bpi-drop p { margin: .35em 0; color: #666; }
+.bpi-drop .bpi-hint { font-size: .9em; color: #888; }
+
+.bpi-list { margin: 1.25em 0; max-height: 340px; overflow-y: auto; border: 1px solid #e6e6e6; border-radius: 4px; }
+.bpi-list:empty { display: none; }
+.bpi-row { display: grid; grid-template-columns: 2.5em 1fr 6em 8em; gap: .5em; align-items: center; padding: .4em .6em; border-bottom: 1px solid #f0f0f0; font-size: .92em; }
+.bpi-row:last-child { border-bottom: 0; }
+.bpi-row .bpi-n { color: #999; text-align: right; }
+.bpi-row .bpi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bpi-row .bpi-size { color: #777; text-align: right; }
+.bpi-row .bpi-state { font-size: .85em; }
+.bpi-row.is-done .bpi-state { color: #2e7d32; }
+.bpi-row.is-failed .bpi-state { color: #c00; }
+.bpi-row.is-rejected { background: #fff6f6; }
+.bpi-row.is-rejected .bpi-state { color: #c00; }
+
+.bpi-bar { height: 6px; background: #e6e6e6; border-radius: 3px; overflow: hidden; }
+.bpi-bar span { display: block; height: 100%; width: 0; background: #205493; transition: width .2s; }
+
+.bpi-actions { display: flex; gap: .75em; align-items: center; margin-top: 1em; flex-wrap: wrap; }
+.bpi-status { color: #555; }
+.bpi-error { color: #c00; margin-top: .75em; }
+/* The panel has three distinct looks, because "working" and "finished" reading
+ * the same is what makes completion hard to notice. */
+.bpi-done { border-radius: 4px; padding: 1.1em 1.25em; margin-top: 1em; border: 1px solid; }
+.bpi-done.is-working { background: #f4f8fd; border-color: #cfe0f5; }
+.bpi-done.is-success { background: #eef7ee; border-color: #9ecf9e; border-left-width: 5px; }
+.bpi-done.is-problem { background: #fdf4f4; border-color: #e3b6b6; border-left-width: 5px; }
+.bpi-done h3 { margin: 0 0 .35em; font-size: 1.15em; display: flex; align-items: center; gap: .5em; }
+.bpi-done.is-success h3 { color: #1e6b1e; }
+.bpi-done.is-problem h3 { color: #a12626; }
+.bpi-done p { margin: .35em 0; color: #444; }
+.bpi-done .bpi-buttons { margin-top: .9em; display: flex; gap: .6em; flex-wrap: wrap; }
+.bpi-done .bpi-primary { background: #1e6b1e; border-color: #1e6b1e; color: #fff; }
+.bpi-tick { display: inline-flex; align-items: center; justify-content: center; width: 1.6em; height: 1.6em; border-radius: 50%; background: #1e6b1e; color: #fff; font-size: .8em; flex: none; }
+</style>
+
+<div class="bpi-wrap">
+
+    <div class="bpi-item">
+        <h4><?php echo $this->escapeHtml($item->displayTitle()); ?></h4>
+        <p>
+            <strong><?php echo $this->translate('Item:'); ?></strong>
+            <a href="<?php echo $this->escapeHtml($item->adminUrl()); ?>">#<?php echo $itemId; ?></a>
+            &middot;
+            <?php echo sprintf(
+                $this->translate('%d media already attached'),
+                $existingMediaCount
+            ); ?>
+        </p>
+    </div>
+
+    <div class="bpi-drop" id="bpi-drop">
+        <p><strong><?php echo $this->translate('Drop the scanned pages here'); ?></strong></p>
+        <p><?php echo $this->translate('or'); ?>
+            <button type="button" class="button" id="bpi-browse"><?php echo $this->translate('choose files'); ?></button>
+        </p>
+        <p class="bpi-hint">
+            <?php echo sprintf(
+                $this->translate('%s · any number of files · up to %d MB each'),
+                strtoupper(implode(', ', $allowedExtensions)),
+                (int) round($maxFileBytes / 1048576)
+            ); ?>
+        </p>
+        <p class="bpi-hint">
+            <?php echo $this->translate('Pages are ordered by filename, so the scanner\'s numbering is the page order.'); ?>
+        </p>
+        <input type="file" id="bpi-input" multiple accept="image/*" style="display:none">
+    </div>
+
+    <div class="bpi-list" id="bpi-list"></div>
+
+    <div class="bpi-actions">
+        <?php // One button, because it is one intention. Uploading to S3 and
+              // creating media are two stages of it, not two decisions. ?>
+        <button type="button" class="button" id="bpi-upload" disabled><?php
+            echo $this->translate('Add pages to this item');
+        ?></button>
+        <span class="bpi-status" id="bpi-status"></span>
+    </div>
+
+    <div class="bpi-error" id="bpi-error" role="alert"></div>
+    <div id="bpi-done"></div>
+</div>
+
+<script>
+window.BPI_CONFIG = {
+    csrf: <?php echo json_encode($csrfToken); ?>,
+    itemId: <?php echo (int) $itemId; ?>,
+    // The baseline progress is measured against — pages already on the item
+    // before this upload, so a second batch does not read as "10 of 10" instantly.
+    existingMediaCount: <?php echo (int) $existingMediaCount; ?>,
+    maxFileBytes: <?php echo (int) $maxFileBytes; ?>,
+    allowedExtensions: <?php echo json_encode($allowedExtensions); ?>,
+    urls: {
+        presign: <?php echo json_encode($this->url('admin/bulk-page-ingest/presign', ['item-id' => $itemId])); ?>,
+        start: <?php echo json_encode($this->url('admin/bulk-page-ingest/start', ['item-id' => $itemId])); ?>,
+        status: <?php echo json_encode($this->url('admin/bulk-page-ingest/status', ['item-id' => $itemId])); ?>,
+        staged: <?php echo json_encode($this->url('admin/bulk-page-ingest/staged', ['item-id' => $itemId])); ?>,
+        item: <?php echo json_encode($this->url('admin/id', ['controller' => 'item', 'action' => 'show', 'id' => $itemId])); ?>,
+        jobBase: <?php echo json_encode($this->url('admin/id', ['controller' => 'job', 'action' => 'show', 'id' => 0])); ?>
+    }
+};
+</script>
+<script src="<?php echo $this->escapeHtmlAttr($this->assetUrl('js/upload.js', 'BulkPageIngest')); ?>"></script>
