@@ -18,10 +18,15 @@ namespace BulkPageIngest\Service;
 final class Sidecar
 {
     /** Fetch one sidecar, or null when it does not exist yet. */
-    public static function fetch(string $iiifBase, string $storageId): ?array
+    public static function fetch(string $iiifBase, string $storageId, string $namespace = 'omeka'): ?array
     {
         // The namespace segment is the derivative pipeline's resolver prefix.
-        $url = sprintf('%s/omeka/%s/canvases.json', rtrim($iiifBase, '/'), $storageId);
+        $url = sprintf(
+            '%s/%s/%s/canvases.json',
+            rtrim($iiifBase, '/'),
+            trim($namespace, '/'),
+            $storageId
+        );
 
         $ch = curl_init($url);
         curl_setopt_array($ch, [

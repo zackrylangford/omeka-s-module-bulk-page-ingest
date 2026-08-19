@@ -98,7 +98,7 @@ class BookPdf
 
         $pages = [];
         foreach ($captures as $capture) {
-            $sidecar = Sidecar::fetch($this->iiifBase, $capture['storage_id']);
+            $sidecar = Sidecar::fetch($this->iiifBase, $capture['storage_id'], $this->namespace);
             $canvas = $sidecar['canvases'][0] ?? null;
             if (!$canvas) {
                 // No derivative yet: skip rather than guess a size. The builder
